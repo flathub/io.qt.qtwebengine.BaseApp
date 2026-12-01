@@ -76,8 +76,10 @@
                         "patches/chromium-flatpak-add-initial-sandbox-support.patch",
                         "patches/chromium-flatpak-adjust-paths-for-the-sandbox.patch",
                         "patches/chromium-flatpak-expose-widevine-into-the-sandbox.patch",
-                        "patches/chromium-fix-gpu-crash.patch"
-
+                        "patches/chromium-077107f.patch",
+                        "patches/chromium-0f809e8.patch",
+                        "patches/chromium-5aaf04f.patch",
+                        "patches/chromium-fad69ec.patch"
                     ],
                     "options": [
                         "--directory=src/3rdparty"

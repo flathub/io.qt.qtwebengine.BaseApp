@@ -1,0 +1,244 @@
+From 5aaf04fbc6232b9504ca95ceadf68cadfa4370f9 Mon Sep 17 00:00:00 2001
+From: Jakob Kummerow <jkummerow@chromium.org>
+Date: Tue, 11 Aug 2026 20:27:41 +0200
+Subject: [PATCH] [Backport] CVE-2026-87491: Out of bounds write in V8
+
+Manual backport of patch originally reviewed on
+https://chromium-review.googlesource.com/c/v8/v8/+/8234942:
+[wasm][sandbox] Fix side effects of WasmGetOwnProperty builtin
+
+We want this builtin to have no side effects, so it should not
+invoke any getters.
+
+Fixed: 543557673
+Change-Id: Ifa3c166e54f2084524c562ba2f57d55e0a51bff6
+Reviewed-on: https://chromium-review.googlesource.com/c/v8/v8/+/8234942
+Auto-Submit: Jakob Kummerow <jkummerow@chromium.org>
+Commit-Queue: Jakob Kummerow <jkummerow@chromium.org>
+Reviewed-by: Thibaud Michaud <thibaudm@chromium.org>
+Cr-Commit-Position: refs/heads/main@{#109190}
+Reviewed-on: https://codereview.qt-project.org/c/qt/qtwebengine-chromium/+/787495
+Reviewed-by: Anu Aliyas <anu.aliyas@qt.io>
+---
+
+diff --git a/chromium/v8/src/builtins/builtins-definitions.h b/chromium/v8/src/builtins/builtins-definitions.h
+index 71f4188..810bea1 100644
+--- a/chromium/v8/src/builtins/builtins-definitions.h
++++ b/chromium/v8/src/builtins/builtins-definitions.h
+@@ -1394,6 +1394,7 @@
+   IF_WASM(TFC, WasmFloat64ToNumber, WasmFloat64ToTagged)                       \
+   IF_WASM(TFC, WasmFloat64ToString, WasmFloat64ToTagged)                       \
+   IF_WASM(TFC, JSToWasmLazyDeoptContinuation, SingleParameterOnStack)          \
++  IF_WASM(TFS, WasmGetOwnProperty, NeedsContext::kNo, kObject, kSymbol)        \
+                                                                                \
+   /* WeakMap */                                                                \
+   TFJ(WeakMapConstructor, kDontAdaptArgumentsSentinel)                         \
+diff --git a/chromium/v8/src/builtins/builtins-wasm-gen.cc b/chromium/v8/src/builtins/builtins-wasm-gen.cc
+index 41bc762..4d84776 100644
+--- a/chromium/v8/src/builtins/builtins-wasm-gen.cc
++++ b/chromium/v8/src/builtins/builtins-wasm-gen.cc
+@@ -182,6 +182,70 @@
+   return IsPageFlagSet(address, MemoryChunk::kInSharedHeap);
+ }
+ 
++// Wasm uses private symbols (e.g. wasm_exception_tag_symbol) to stamp certain
++// objects. This builtin checks for presence of such symbols; it is a
++// specialization of "GetOwnProperty" behavior: if the object is not a plain
++// JS object or the property is not an own data property, return undefined.
++// To allow compilers to assume no side effects from this builtin, it's
++// particularly important to not invoke any getters.
++TF_BUILTIN(WasmGetOwnProperty, WasmBuiltinsAssembler) {
++  TNode<Object> object = Parameter<Object>(Descriptor::kObject);
++  TNode<Symbol> symbol = Parameter<Symbol>(Descriptor::kSymbol);
++
++  Label return_undefined(this, Label::kDeferred);
++
++  GotoIf(TaggedIsSmi(object), &return_undefined);
++  TNode<HeapObject> heap_object = CAST(object);
++
++  TNode<Map> map = LoadMap(heap_object);
++  TNode<Int32T> instance_type = LoadMapInstanceType(map);
++
++  GotoIfNot(IsJSReceiverInstanceType(instance_type), &return_undefined);
++  GotoIf(IsSpecialReceiverInstanceType(instance_type), &return_undefined);
++
++  TNode<JSObject> js_object = CAST(heap_object);
++
++  {
++    TVARIABLE(HeapObject, var_meta_storage);
++    TVARIABLE(IntPtrT, var_entry);
++    TVARIABLE(Object, var_value);
++    TVARIABLE(Uint32T, var_details);
++    Label if_found_fast(this), if_found_dict(this), got_value(this);
++
++    TryLookupPropertyInSimpleObject(
++        js_object, map, symbol, &if_found_fast, &if_found_dict,
++        &var_meta_storage, &var_entry, &return_undefined, &return_undefined);
++
++    BIND(&if_found_fast);
++    {
++      TNode<DescriptorArray> descriptors = CAST(var_meta_storage.value());
++      LoadPropertyFromFastObject(js_object, map, descriptors, var_entry.value(),
++                                 &var_details, &var_value);
++      Goto(&got_value);
++    }
++
++    BIND(&if_found_dict);
++    {
++      TNode<PropertyDictionary> dictionary = CAST(var_meta_storage.value());
++      LoadPropertyFromDictionary(dictionary, var_entry.value(), &var_details,
++                                 &var_value);
++      Goto(&got_value);
++    }
++
++    BIND(&got_value);
++    {
++      TNode<Uint32T> kind =
++          DecodeWord32<PropertyDetails::KindField>(var_details.value());
++      constexpr int kData = static_cast<int>(PropertyKind::kData);
++      GotoIfNot(Word32Equal(kind, Int32Constant(kData)), &return_undefined);
++      Return(var_value.value());
++    }
++  }
++
++  BIND(&return_undefined);
++  Return(UndefinedConstant());
++}
++
+ #include "src/codegen/undef-code-stub-assembler-macros.inc"
+ 
+ }  // namespace v8::internal
+diff --git a/chromium/v8/src/builtins/wasm.tq b/chromium/v8/src/builtins/wasm.tq
+index d39e039..424f8f3 100644
+--- a/chromium/v8/src/builtins/wasm.tq
++++ b/chromium/v8/src/builtins/wasm.tq
+@@ -822,35 +822,6 @@
+   return TargetAndImplicitArg{target: target, implicit_arg: implicitArg};
+ }
+ 
+-extern macro TryHasOwnProperty(HeapObject, Map, InstanceType, Name): never
+-    labels Found, NotFound, Bailout;
+-type OnNonExistent constexpr 'OnNonExistent';
+-const kReturnUndefined: constexpr OnNonExistent
+-    generates 'OnNonExistent::kReturnUndefined';
+-extern macro SmiConstant(constexpr OnNonExistent): Smi;
+-extern transitioning builtin GetPropertyWithReceiver(
+-    implicit context: Context)(JSAny, Name, JSAny, Smi): JSAny;
+-
+-transitioning builtin WasmGetOwnProperty(
+-    implicit context: Context)(object: Object, uniqueName: Name): JSAny {
+-  try {
+-    const heapObject: HeapObject =
+-        TaggedToHeapObject(object) otherwise NotFound;
+-    const receiver: JSReceiver =
+-        Cast<JSReceiver>(heapObject) otherwise NotFound;
+-    try {
+-      TryHasOwnProperty(
+-          receiver, receiver.map, receiver.instanceType, uniqueName)
+-          otherwise Found, NotFound, NotFound;
+-    } label Found {
+-      return GetPropertyWithReceiver(
+-          receiver, uniqueName, receiver, SmiConstant(kReturnUndefined));
+-    }
+-  } label NotFound deferred {
+-    return Undefined;
+-  }
+-}
+-
+ // Trap builtins.
+ 
+ builtin WasmTrap(error: Smi): JSAny {
+diff --git a/chromium/v8/src/compiler/turboshaft/builtin-call-descriptors.h b/chromium/v8/src/compiler/turboshaft/builtin-call-descriptors.h
+index a47a94f..d4133fd 100644
+--- a/chromium/v8/src/compiler/turboshaft/builtin-call-descriptors.h
++++ b/chromium/v8/src/compiler/turboshaft/builtin-call-descriptors.h
+@@ -731,7 +731,7 @@
+     using results_t = std::tuple<V<Object>>;
+ 
+     static constexpr bool kNeedsFrameState = false;
+-    static constexpr bool kNeedsContext = true;
++    static constexpr bool kNeedsContext = false;
+     static constexpr Operator::Properties kProperties = Operator::kNoThrow;
+     static constexpr OpEffects kEffects = base_effects.CanReadHeapMemory();
+   };
+diff --git a/chromium/v8/src/wasm/baseline/liftoff-compiler.cc b/chromium/v8/src/wasm/baseline/liftoff-compiler.cc
+index f0ca72f..8607e14 100644
+--- a/chromium/v8/src/wasm/baseline/liftoff-compiler.cc
++++ b/chromium/v8/src/wasm/baseline/liftoff-compiler.cc
+@@ -1638,16 +1638,12 @@
+     LiftoffRegister tag_symbol_reg =
+         pinned.set(__ GetUnusedRegister(kGpReg, pinned));
+     LoadExceptionSymbol(tag_symbol_reg.gp(), pinned, root_index);
+-    LiftoffRegister context_reg =
+-        pinned.set(__ GetUnusedRegister(kGpReg, pinned));
+-    LOAD_TAGGED_PTR_INSTANCE_FIELD(context_reg.gp(), NativeContext, pinned);
+ 
+     VarState tag_symbol{kRef, tag_symbol_reg, 0};
+-    VarState context{kRef, context_reg, 0};
+ 
+     CallBuiltin(Builtin::kWasmGetOwnProperty,
+-                MakeSig::Returns(kRef).Params(kRef, kRef, kRef),
+-                {exception, tag_symbol, context}, kNoSourcePosition);
++                MakeSig::Returns(kRef).Params(kRef, kRef),
++                {exception, tag_symbol}, kNoSourcePosition);
+ 
+     return LiftoffRegister(kReturnRegister0);
+   }
+diff --git a/chromium/v8/src/wasm/turboshaft-graph-interface.cc b/chromium/v8/src/wasm/turboshaft-graph-interface.cc
+index 9cbb29f..2450c5d 100644
+--- a/chromium/v8/src/wasm/turboshaft-graph-interface.cc
++++ b/chromium/v8/src/wasm/turboshaft-graph-interface.cc
+@@ -3749,11 +3749,9 @@
+ 
+     BindBlockAndGeneratePhis(decoder, block->false_or_loop_or_catch_block,
+                              nullptr, &block->exception);
+-    V<NativeContext> native_context = instance_cache_.native_context();
+     V<WasmTagObject> caught_tag = V<WasmTagObject>::Cast(
+         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmGetOwnProperty>(
+-            decoder, native_context,
+-            {block->exception, LOAD_ROOT(wasm_exception_tag_symbol)}));
++            decoder, {block->exception, LOAD_ROOT(wasm_exception_tag_symbol)}));
+     // TODO(14616): Support shared tags.
+     V<FixedArray> instance_tags =
+         LOAD_IMMUTABLE_INSTANCE_FIELD(trusted_instance_data(false), TagsTable,
+@@ -3783,7 +3781,7 @@
+ 
+       IF (UNLIKELY(caught_tag_undefined)) {
+         V<Object> tag_object = __ Load(
+-            native_context, LoadOp::Kind::TaggedBase(),
++            instance_cache_.native_context(), LoadOp::Kind::TaggedBase(),
+             MemoryRepresentation::TaggedPointer(),
+             NativeContext::OffsetOfElementAt(Context::WASM_JS_TAG_INDEX));
+         V<Object> js_tag = __ Load(tag_object, LoadOp::Kind::TaggedBase(),
+@@ -3883,11 +3881,9 @@
+       BrOrRet(decoder, catch_case.br_imm.depth);
+       return;
+     }
+-    V<NativeContext> native_context = instance_cache_.native_context();
+     V<WasmTagObject> caught_tag = V<WasmTagObject>::Cast(
+         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmGetOwnProperty>(
+-            decoder, native_context,
+-            {block->exception, LOAD_ROOT(wasm_exception_tag_symbol)}));
++            decoder, {block->exception, LOAD_ROOT(wasm_exception_tag_symbol)}));
+     // TODO(14616): Support shared tags.
+     V<FixedArray> instance_tags =
+         LOAD_IMMUTABLE_INSTANCE_FIELD(trusted_instance_data(false), TagsTable,
+@@ -3917,7 +3913,7 @@
+ 
+       IF (UNLIKELY(caught_tag_undefined)) {
+         V<Object> tag_object = __ Load(
+-            native_context, LoadOp::Kind::TaggedBase(),
++            instance_cache_.native_context(), LoadOp::Kind::TaggedBase(),
+             MemoryRepresentation::TaggedPointer(),
+             NativeContext::OffsetOfElementAt(Context::WASM_JS_TAG_INDEX));
+         V<Object> js_tag = __ Load(tag_object, LoadOp::Kind::TaggedBase(),
+@@ -8478,8 +8474,7 @@
+                            base::Vector<Value> values) {
+     V<FixedArray> exception_values_array = V<FixedArray>::Cast(
+         CallBuiltinThroughJumptable<BuiltinCallDescriptor::WasmGetOwnProperty>(
+-            decoder, instance_cache_.native_context(),
+-            {exception, LOAD_ROOT(wasm_exception_values_symbol)}));
++            decoder, {exception, LOAD_ROOT(wasm_exception_values_symbol)}));
+ 
+     int index = 0;
+     for (Value& value : values) {
