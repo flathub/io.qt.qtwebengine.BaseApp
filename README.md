@@ -1,6 +1,6 @@
 # QtWebEngine BaseApp
 
-This base application provides Qt's WebEngine module, which is missing from the KDE runtime, and makes it possible to
+This base application provides Qt's WebEngine module, which is missing in older KDE runtimes, and makes it possible to
 quickly and easily package applications that depend on this module.
 
 If you just found this base application, then you might also be interested in the [PyQt base application](https://github.com/flathub/com.riverbankcomputing.PyQt.BaseApp).
@@ -16,6 +16,8 @@ Any branch based on a non-EOL base runtime should be supported. Branches are con
 | `branch/5.15-25.08` | 5.15-25.08             | KDE 5.15-25.08 FDSDK 25.08 | 5.15.x-lts           |
 | `branch/6.10`       | 6.10                   | KDE 6.10       FDSDK 25.08 | 6.10.x               |
 | `branch/6.11`       | 6.11                   | KDE 6.11       FDSDK 25.08 | 6.11.x               |
+
+**Note**: Both, *QtWebEngine* and *PySide*, have been integrated in the `qt6.12` branch of the KDE Flatpak Runtime. You need to remove references to this BaseApp from your App when migrating to a recent Runtime.
 
 ## Features
 
