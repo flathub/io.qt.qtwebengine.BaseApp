@@ -1,0 +1,29 @@
+commit f12b3a8ac2089a3c6638ce297f8e65428fbcfad6
+Author: Michael Brüning <michael.bruning@qt.io>
+Date:   Tue Oct 27 23:14:28 2026 +0100
+
+    Remove WebGPU API surface / CVE-2026-113188
+    
+    While WebGPU is currently unsupported in Qt WebEngine, the API is still
+    exposed to JavaScript althoug it is not working. To prevent any issues
+    that might be related to this, disable the feature altogether to remove
+    the API from JavaScript altogether.
+    
+    Task-number: QTBUG-151733
+    Change-Id: I5d03d9dc78f16bb2f900bfebdbe38fb83a3dff4f
+    Reviewed-by: Moss Heim <moss.heim@qt.io>
+    (cherry picked from commit e9d5d4611172cfe2e5f06e27fc66d524558699ff)
+    Reviewed-by: Qt Cherry-pick Bot <cherrypick_bot@qt-project.org>
+
+diff --git a/src/core/web_engine_context.cpp b/src/core/web_engine_context.cpp
+index aeb164673..fa9035ee5 100644
+--- a/src/core/web_engine_context.cpp
++++ b/src/core/web_engine_context.cpp
+@@ -678,6 +678,7 @@ WebEngineContext::WebEngineContext()
+     disableFeatures.push_back(features::kBackgroundFetch.name);
+     disableFeatures.push_back(features::kInstalledApp.name);
+     parsedCommandLine.AppendSwitchASCII(switches::kDisableBlinkFeatures, "WebOTP");
++    disableFeatures.push_back(features::kWebGPUService.name);
+     disableFeatures.push_back(features::kWebOTP.name);
+     disableFeatures.push_back(features::kWebPayments.name);
+     disableFeatures.push_back(features::kWebUsb.name);
