@@ -1,0 +1,50 @@
+From e3fc50e10fa60b027099ce7a565aad5f136ce405 Mon Sep 17 00:00:00 2001
+From: Joey Arhar <jarhar@chromium.org>
+Date: Sat, 7 Nov 2026 09:46:21 -0800
+Subject: [backport] CVE-2026-125346 and CVE-2026-125350: Use after free in XML
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Fix use-after-free in libxslt direct pattern match cache
+
+xsltTestCompMatchDirect read the cached node-set from the transform
+context's runtime extras before calling xmlXPathEval, then freed that
+pointer afterwards. The evaluation can re-enter the function for the
+same cache slot (e.g. via a lazily evaluated global variable whose value
+runs xsl:number), and the nested call may free and replace the cached
+object, resulting in a double free. Re-read the slot after the
+evaluation.
+
+Fixed: 582442907, 572578603
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/src/+/8762073
+Change-Id: I535c3ba61bfdc951683590cd31f4fc6b8fa0a46a
+Reviewed-on: https://codereview.qt-project.org/c/qt/qtwebengine-chromium/+/787417
+Reviewed-by: Michael Brüning <michael.bruning@qt.io>
+---
+ chromium/third_party/libxslt/src/libxslt/pattern.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/chromium/third_party/libxslt/src/libxslt/pattern.c b/chromium/third_party/libxslt/src/libxslt/pattern.c
+index 581f17919fe..019a5cebbb3 100644
+--- a/chromium/third_party/libxslt/src/libxslt/pattern.c
++++ b/chromium/third_party/libxslt/src/libxslt/pattern.c
+@@ -581,6 +581,15 @@ xsltTestCompMatchDirect(xsltTransformContextPtr ctxt, xsltCompMatchPtr comp,
+ 	    nocache = 1;
+ 
+ 	if (nocache == 0) {
++	    /*
++	     * xmlXPathEval can re-enter this function for the same cache
++	     * slot, e.g. through a lazily evaluated global variable whose
++	     * value runs xsl:number. The nested call may free or replace
++	     * the cached object, so re-read it instead of using the value
++	     * read before the evaluation.
++	     */
++	    list = (xmlXPathObjectPtr)
++		XSLT_RUNTIME_EXTRA_LST(ctxt, sel->lenExtra);
+ 	    if (list != NULL)
+ 		xmlXPathFreeObject(list);
+ 	    list = newlist;
+-- 
+cgit v1.2.3
+
