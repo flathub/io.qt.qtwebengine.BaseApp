@@ -1,0 +1,246 @@
+commit e794487b9e04bbc530221568219308cf7b6031da
+Author: Michal Klocek <michal.klocek@qt.io>
+Date:   Thu Oct 15 10:42:29 2026 +0200
+
+    Fix html select when WebEngineView is on Flickable
+    
+    We track global mapping changes of QQuickWebEngineView since 85be04668,
+    however QQuickWebEngineView::itemChange only hooks into
+    xChanged/yChanged of ancestors present when the view's parent changes.
+    In case of:
+    
+    Flickable {
+        Item {
+            WebEngineView {
+            }
+        }
+    }
+    
+    the WebEngineView is parented to the container Item. At that point the
+    Item has no parent yet, so only the Item itself gets connected. Then the
+    Item is reparented into the Flickable's contentItem. The view doesn't
+    get ItemParentHasChanged for that, so contentItem (which moves when you
+    scroll) is never connected.
+    
+    Therefore, introduce trackAncestors(), which not only tracks
+    xChanged/yChanged and polish the delegate (as before), but also tacks
+    parentChanged and it rebuilds the tracked chain and polish. This will
+    catch the container 'Item' being reparented into contentItem, and any
+    later reparenting anywhere up the chain.
+    
+    Also make it nicer and sure we reconnect signals only we connected
+    before.
+    
+    Fixes: QTBUG-150300
+    Change-Id: I327c50acd7bacf186a03ada1a700482e6ecb172b
+    Reviewed-by: Allan Sandfeld Jensen <allan.jensen@qt.io>
+    (cherry picked from commit ec3b7023c097c4dcf01f5e8192291cdd3529e3b3)
+    Reviewed-by: Qt Cherry-pick Bot <cherrypick_bot@qt-project.org>
+    (cherry picked from commit 1f18a737fd141682b2bbb4484d090edadf9dcdad)
+
+diff --git a/src/webenginequick/api/qquickwebengineview.cpp b/src/webenginequick/api/qquickwebengineview.cpp
+index 05de31d7e..81d7e4360 100644
+--- a/src/webenginequick/api/qquickwebengineview.cpp
++++ b/src/webenginequick/api/qquickwebengineview.cpp
+@@ -1117,6 +1117,35 @@ void QQuickWebEngineViewPrivate::delegateItemChanged(QtWebEngineCore::RenderWidg
+     }
+ }
+ 
++void QQuickWebEngineViewPrivate::trackAncestors()
++{
++    Q_Q(QQuickWebEngineView);
++
++    for (const QMetaObject::Connection &connection : std::as_const(m_ancestorConnections))
++        QObject::disconnect(connection);
++    m_ancestorConnections.clear();
++
++    const auto polishDelegate = [q]() {
++        if (q->d_ptr && q->d_ptr->delegateItem)
++            q->d_ptr->delegateItem->polish();
++    };
++    const auto ancestorReparented = [q, polishDelegate]() {
++        if (!q->d_ptr)
++            return;
++        q->d_ptr->trackAncestors();
++        polishDelegate();
++    };
++
++    for (QQuickItem *item = q->parentItem(); item; item = item->parentItem()) {
++        m_ancestorConnections.append(
++                QObject::connect(item, &QQuickItem::xChanged, q, polishDelegate));
++        m_ancestorConnections.append(
++                QObject::connect(item, &QQuickItem::yChanged, q, polishDelegate));
++        m_ancestorConnections.append(
++                QObject::connect(item, &QQuickItem::parentChanged, q, ancestorReparented));
++    }
++}
++
+ void QQuickWebEngineViewPrivate::updateAction(QQuickWebEngineView::WebAction action) const
+ {
+     QQuickWebEngineAction *a = actions[action];
+@@ -1910,26 +1939,7 @@ void QQuickWebEngineView::itemChange(ItemChange change, const ItemChangeData &va
+             d_ptr->adapter->setVisible(isVisible());
+     }
+     if (change == ItemParentHasChanged) {
+-        // track global offset changes
+-        QQuickItem *item = value.item;
+-        // detach
+-        while (item) {
+-            disconnect(item, nullptr, this, nullptr);
+-            item = item->parentItem();
+-        }
+-        // attach
+-        item = parentItem();
+-        while (item) {
+-            connect(item, &QQuickItem::xChanged, this, [this]() {
+-                if (d_ptr && d_ptr->delegateItem)
+-                    d_ptr->delegateItem->polish();
+-            });
+-            connect(item, &QQuickItem::yChanged, this, [this]() {
+-                if (d_ptr && d_ptr->delegateItem)
+-                    d_ptr->delegateItem->polish();
+-            });
+-            item = item->parentItem();
+-        }
++        d_ptr->trackAncestors();
+         if (d_ptr->delegateItem)
+             d_ptr->delegateItem->polish();
+     }
+diff --git a/src/webenginequick/api/qquickwebengineview_p_p.h b/src/webenginequick/api/qquickwebengineview_p_p.h
+index fc710512a..26f7ca219 100644
+--- a/src/webenginequick/api/qquickwebengineview_p_p.h
++++ b/src/webenginequick/api/qquickwebengineview_p_p.h
+@@ -150,6 +150,7 @@ public:
+     static void bindViewAndDelegateItem(QQuickWebEngineViewPrivate *viewPrivate, QtWebEngineCore::RenderWidgetHostViewQtDelegateItem *delegateItem);
+     void delegateItemChanged(QtWebEngineCore::RenderWidgetHostViewQtDelegateItem *oldDelegateItem,
+                              QtWebEngineCore::RenderWidgetHostViewQtDelegateItem *newDelegateItem);
++    void trackAncestors();
+ 
+     QQuickWebEngineProfile *m_profile;
+     QSharedPointer<QtWebEngineCore::WebContentsAdapter> adapter;
+@@ -171,6 +172,7 @@ public:
+     bool m_isBeingAdopted;
+     mutable QQuickWebEngineAction *actions[QQuickWebEngineView::WebActionCount];
+     QtWebEngineCore::RenderWidgetHostViewQtDelegateItem *delegateItem = nullptr;
++    QList<QMetaObject::Connection> m_ancestorConnections;
+ 
+     bool profileInitialized() const;
+     QQuickWebEngineScriptCollection *getUserScripts();
+diff --git a/tests/auto/quick/qquickwebengineview/tst_qquickwebengineview.cpp b/tests/auto/quick/qquickwebengineview/tst_qquickwebengineview.cpp
+index ac491b1f0..b2e1bc5bf 100644
+--- a/tests/auto/quick/qquickwebengineview/tst_qquickwebengineview.cpp
++++ b/tests/auto/quick/qquickwebengineview/tst_qquickwebengineview.cpp
+@@ -81,6 +81,7 @@ private Q_SLOTS:
+     void accessibilityRect();
+ #endif
+     void htmlSelectPopup();
++    void htmlSelectPopupInScrolledFlickable();
+     void savePage_data();
+     void savePage();
+     void javaScriptConsoleMessage();
+@@ -1333,6 +1334,15 @@ void tst_QQuickWebEngineView::accessibilityRect()
+ 
+ #endif // QT_CONFIG(accessibility)
+ 
++static QQuickWindow *findPopup(QQuickView *view)
++{
++    for (auto *w : QGuiApplication::topLevelWindows()) {
++        if (w->transientParent() == view)
++            return qobject_cast<QQuickWindow *>(w);
++    }
++    return nullptr;
++};
++
+ void tst_QQuickWebEngineView::htmlSelectPopup()
+ {
+     m_window->show();
+@@ -1352,13 +1362,6 @@ void tst_QQuickWebEngineView::htmlSelectPopup()
+ 
+     makeTouch(view.window(), elementCenter(&view, "select"));
+     QPointer<QQuickWindow> popup;
+-    auto findPopup = [](QQuickView *view) -> QQuickWindow * {
+-        for (auto window : QApplication::topLevelWindows()) {
+-            if (window->transientParent() == view)
+-                return dynamic_cast<QQuickWindow *>(window);
+-        }
+-        return nullptr;
+-    };
+     QTRY_VERIFY((popup = findPopup(m_window.get())));
+     QCOMPARE(activeElementId(&view), QStringLiteral("select"));
+ 
+@@ -1369,6 +1372,75 @@ void tst_QQuickWebEngineView::htmlSelectPopup()
+     QCOMPARE(evaluateJavaScriptSync(&view, "document.getElementById('select').value").toString(), QStringLiteral("O2"));
+ }
+ 
++void tst_QQuickWebEngineView::htmlSelectPopupInScrolledFlickable()
++{
++    QQmlEngine engine;
++    QQmlComponent component(&engine);
++    component.setData(QByteArrayLiteral("import QtQuick\n"
++                                        "import QtWebEngine\n"
++                                        "Flickable {\n"
++                                        "    width: 400; height: 300\n"
++                                        "    contentWidth: 800; contentHeight: 600\n"
++                                        "    Item {\n"
++                                        "        anchors.fill: parent\n"
++                                        "        WebEngineView {\n"
++                                        "            objectName: 'webEngineView'\n"
++                                        "            x: 100; y: 100; width: 300; height: 200\n"
++                                        "        }\n"
++                                        "    }\n"
++                                        "}\n"),
++                      QUrl());
++    QQuickView window;
++    std::unique_ptr<QQuickItem> flickable(qobject_cast<QQuickItem *>(component.create()));
++    QVERIFY2(flickable, qPrintable(component.errorString()));
++    flickable->setParentItem(window.contentItem());
++    window.resize(400, 300);
++    window.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++    auto *view = flickable->findChild<QQuickWebEngineView *>("webEngineView");
++    QVERIFY(view);
++    view->loadHtml("<html><body style='margin:0'>"
++                   "<select id='select'>"
++                   "<option value='O1'>O1</option><option value='O2'>O2</option></select>"
++                   "</body></html>");
++    QVERIFY(waitForLoadSucceeded(view));
++
++    QSignalSpy frameSwappedSpy(&window, &QQuickWindow::frameSwapped);
++    flickable->setProperty("contentX", 60);
++    flickable->setProperty("contentY", 80);
++    QCOMPARE(view->mapToScene(QPointF(0, 0)), QPointF(40, 20)); // x: 100 - 60 , y: 100 - 80
++    QVERIFY(frameSwappedSpy.wait());
++
++    // we need bounidng box of selcet instead of just 'elementCenter'
++    const QVariantList rect =
++            evaluateJavaScriptSync(
++                    view,
++                    "(function() {"
++                    "   var rect = document.getElementById('select').getBoundingClientRect();"
++                    "   return [rect.left, rect.top, rect.width, rect.height];"
++                    "})()")
++                    .toList();
++    QCOMPARE(rect.size(), 4);
++    const QRectF selectRect(rect[0].toReal(), rect[1].toReal(), rect[2].toReal(), rect[3].toReal());
++    const QPoint selectCenter = view->mapToScene(selectRect.center()).toPoint();
++    QTest::touchEvent(&window, touchDevice()).press(1, selectCenter);
++    QTest::touchEvent(&window, touchDevice()).release(1, selectCenter);
++
++    QPointer<QQuickWindow> popup;
++    QTRY_VERIFY(popup = findPopup(&window));
++    QTRY_VERIFY(popup->isVisible() && popup->width() > 0);
++
++    // check if popup opens below the select element, allow roughly 2 px rounding errro on each axis
++    const QPoint expected = window.mapToGlobal(view->mapToScene(selectRect.bottomLeft()).toPoint());
++    QVERIFY2((popup->position() - expected).manhattanLength() <= 4,
++             qPrintable(QString("popup at %1,%2, expected at %3,%4")
++                                .arg(popup->x())
++                                .arg(popup->y())
++                                .arg(expected.x())
++                                .arg(expected.y())));
++}
++
+ void tst_QQuickWebEngineView::savePage_data()
+ {
+     QTest::addColumn<QWebEngineDownloadRequest::SavePageFormat>("savePageFormat");
