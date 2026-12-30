@@ -914,7 +914,7 @@ diff -Naur a/chromium/sandbox/linux/services/flatpak_sandbox.cc b/chromium/sandb
 +  writer.CloseContainer(&env_writer);
 +
 +  int spawn_flags = kFlatpakSpawn_Sandbox | kFlatpakSpawn_ExposePids |
-+                    kFlatpakSpawn_NotifyStart;
++                    kFlatpakSpawn_NotifyStart | kFlatpakSpawn_NoNetwork;
 +  int sandbox_flags = 0;
 +
 +#ifndef NDEBUG
